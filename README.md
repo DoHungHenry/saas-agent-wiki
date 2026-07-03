@@ -48,6 +48,16 @@ python3 wiki.py --demo-hallucination   # watch the gate REJECT a fabricated fact
 Every run appends one row to `measurement-log.jsonl` (role, completeness, verdict, timing) —
 because you can't improve what you don't measure.
 
+### Tests
+
+```bash
+python3 -m unittest -v
+```
+
+The suite asserts the reliability claim directly — most importantly that a fact citing a
+source not in the KB is **REJECTED**, not served. If the gate ever stops catching a
+hallucinated claim, the tests fail.
+
 ---
 
 ## The verification gate (the point)
