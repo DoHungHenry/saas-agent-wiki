@@ -1,25 +1,21 @@
 #!/usr/bin/env python3
 """
-Role-Based Verifiable Wiki
-==========================
+Role-Based Verifiable Wiki — shared engine
+==========================================
 
-One canonical knowledge base, served to role-assigned agents — each in its own
-template shape — through a verification gate (completeness, grounding, freshness)
+One canonical knowledge base per domain, served to role-assigned agents — each in its
+own template shape — through a verification gate (completeness, grounding, freshness)
 so every answer is trustworthy.
 
-Why: most "AI wiki" setups do retrieval. Retrieval that is sometimes incomplete or
-hallucinated is exactly the failure that makes teams distrust AI. This adds the layer
-that is usually missing: the extraction is *verified* before it reaches anyone.
+This module is DOMAIN-AGNOSTIC. Domains live under ``domains/<name>/knowledge-base.md``
+and follow a common anchor schema (type: state | transition | rule | open), so the same
+engine and role projections work on any domain unchanged.
 
-Stdlib only. No install, no API key. Deterministic projection (v1) so results are
-reproducible and the grounding check is exact.
-
-Usage:
-    python3 wiki.py --role orchestrator --task "How is on-hold handled?"
-    python3 wiki.py --role evaluator   --task "What must always hold?"
-    python3 wiki.py --role curator      --task "What do we know, and what's unknown?"
-    python3 wiki.py --self-check              # run all roles
-    python3 wiki.py --demo-hallucination      # show the gate REJECTING a fabricated fact
+Stdlib only. Run from the repo root:
+    python3 -m core.wiki --list-domains
+    python3 -m core.wiki --domain support-ticket --role orchestrator --task "How is on-hold handled?"
+    python3 -m core.wiki --domain support-ticket --self-check
+    python3 -m core.wiki --domain support-ticket --demo-hallucination
 """
 
 import argparse
@@ -28,17 +24,30 @@ import re
 from datetime import date, datetime
 from pathlib import Path
 
-BASE = Path(__file__).parent
-KB_PATH = BASE / "knowledge-base" / "support-ticket-lifecycle.md"
+BASE = Path(__file__).resolve().parent.parent      # repo root
+DOMAINS_DIR = BASE / "domains"
 LOG_PATH = BASE / "measurement-log.jsonl"
 
 
 # --------------------------------------------------------------------------- #
-# Knowledge base parsing — the wiki is plain markdown; agents read it directly #
+# Domains                                                                       #
+# --------------------------------------------------------------------------- #
+def kb_path(domain):
+    return DOMAINS_DIR / domain / "knowledge-base.md"
+
+
+def available_domains():
+    if not DOMAINS_DIR.exists():
+        return []
+    return sorted(p.name for p in DOMAINS_DIR.iterdir() if (p / "knowledge-base.md").exists())
+
+
+# --------------------------------------------------------------------------- #
+# Knowledge base parsing — the wiki is plain markdown; agents read it directly  #
 # --------------------------------------------------------------------------- #
 def parse_kb(path):
     """Return (meta, anchors). Anchors are the atomic, citable facts (#s1, #t5, ...)."""
-    text = path.read_text(encoding="utf-8")
+    text = Path(path).read_text(encoding="utf-8")
 
     meta = {}
     m = re.search(r"<!--\s*meta(.*?)-->", text, re.S)
@@ -68,10 +77,9 @@ def _by_type(anchors, t):
 
 
 # --------------------------------------------------------------------------- #
-# Role templates — each role-assigned agent needs the same facts, shaped        #
-# differently. A projection fills the template ONLY from KB anchors.            #
-# Every filled value carries the anchor ids it came from (`refs`) so the        #
-# grounding check can prove nothing was invented.                               #
+# Role templates — same facts, shaped per role. Every filled value carries the  #
+# anchor ids it came from (`refs`) so the grounding check can prove nothing was #
+# invented. Works on any domain that follows the common anchor schema.          #
 # --------------------------------------------------------------------------- #
 def project_orchestrator(anchors, meta):
     tr = _by_type(anchors, "transition")
@@ -173,7 +181,6 @@ def verify(role, output, anchors, meta):
         age = (date.today() - datetime.strptime(lv, "%Y-%m-%d").date()).days
     except (TypeError, ValueError):
         age = None
-
     stale = age is None or age > threshold
 
     if unanchored:
@@ -210,11 +217,12 @@ def render(role, task, output, gate):
         print(f"    {k}: {gate[k]}")
 
 
-def log_run(role, task, output, gate, meta):
+def log_run(domain, role, task, output, gate, meta):
     required = ROLES[role]["required"]
     filled = sum(1 for f in required if output.get(f))
     row = {
         "ts": datetime.now().isoformat(timespec="seconds"),
+        "domain": domain,
         "kb_version": meta.get("version"),
         "role": role,
         "task": task,
@@ -229,7 +237,7 @@ def log_run(role, task, output, gate, meta):
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def run(role, task, anchors, meta, poison=False):
+def run(domain, role, task, anchors, meta, poison=False):
     output = ROLES[role]["project"](anchors, meta)
     if poison:  # demo: inject a fact with no source -> gate must catch it
         output["facts"].append(
@@ -237,38 +245,48 @@ def run(role, task, anchors, meta, poison=False):
         )
     gate = verify(role, output, anchors, meta)
     render(role, task, output, gate)
-    log_run(role, task, output, gate, meta)
+    log_run(domain, role, task, output, gate, meta)
     return gate
 
 
 # --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description="Role-Based Verifiable Wiki")
+    ap.add_argument("--domain", default="support-ticket", help="domain under domains/")
     ap.add_argument("--role", choices=list(ROLES))
     ap.add_argument("--task", default="(unspecified)")
+    ap.add_argument("--list-domains", action="store_true")
     ap.add_argument("--self-check", action="store_true", help="run all roles")
     ap.add_argument("--demo-hallucination", action="store_true",
                     help="inject a fabricated fact and show the gate rejecting it")
     args = ap.parse_args()
 
-    meta, anchors = parse_kb(KB_PATH)
+    if args.list_domains:
+        for d in available_domains():
+            print(d)
+        return
+
+    path = kb_path(args.domain)
+    if not path.exists():
+        ap.error(f"unknown domain '{args.domain}'. Available: {available_domains() or '(none)'}")
+    meta, anchors = parse_kb(path)
 
     if args.demo_hallucination:
-        print("Injecting a fabricated claim (no source anchor) into the curator output...")
-        gate = run("curator", "demo: hallucinated fact", anchors, meta, poison=True)
+        print(f"[{args.domain}] injecting a fabricated claim (no source anchor) into curator output...")
+        gate = run(args.domain, "curator", "demo: hallucinated fact", anchors, meta, poison=True)
         print(f"\n>>> Gate verdict: {gate['verdict']} "
               f"({'caught the hallucination' if gate['verdict'] == 'REJECTED' else 'MISS'})")
         return
 
     if args.self_check:
         for role in ROLES:
-            run(role, "self-check", anchors, meta)
+            run(args.domain, role, "self-check", anchors, meta)
         print(f"\nLogged {len(ROLES)} runs to {LOG_PATH.name}")
         return
 
     if not args.role:
-        ap.error("provide --role, or use --self-check / --demo-hallucination")
-    run(args.role, args.task, anchors, meta)
+        ap.error("provide --role, or use --self-check / --demo-hallucination / --list-domains")
+    run(args.domain, args.role, args.task, anchors, meta)
 
 
 if __name__ == "__main__":
