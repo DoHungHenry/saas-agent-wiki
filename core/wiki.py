@@ -162,30 +162,69 @@ ROLES = {
 # --------------------------------------------------------------------------- #
 # Verification gate — the differentiator                                        #
 # --------------------------------------------------------------------------- #
+def _parse_date(s):
+    """Parse an ISO date, or None if absent/malformed (treated as no constraint)."""
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
 def verify(role, output, anchors, meta):
-    required = ROLES[role]["required"]
+    """Verify a role projection against the KB (completeness for that role's fields)."""
+    return _gate(ROLES[role]["required"], output, anchors, meta)
+
+
+def _gate(required, output, anchors, meta):
+    """Core verification gate. `required` = the fields that must be non-empty.
+    Shared by role projections (verify) and externally-supplied filings (check_filing)."""
     valid_ids = set(anchors)
 
     missing = [f for f in required if not output.get(f)]
 
+    # Split cited refs into unanchored (no such anchor = possible hallucination)
+    # and cited (a real anchor the output relies on — subject to per-anchor freshness).
     unanchored = []
+    cited = set()
     for items in output.values():
         for it in items:
             for ref in it.get("refs", []):
-                if ref not in valid_ids:
+                if ref in valid_ids:
+                    cited.add(ref)
+                else:
                     unanchored.append(ref)
 
-    lv = meta.get("last_verified")
+    # Doc-level freshness: is the whole KB past its verification window?
     threshold = int(meta.get("freshness_days", "90"))
-    try:
-        age = (date.today() - datetime.strptime(lv, "%Y-%m-%d").date()).days
-    except (TypeError, ValueError):
-        age = None
+    verified_on = _parse_date(meta.get("last_verified"))
+    age = (date.today() - verified_on).days if verified_on else None
     stale = age is None or age > threshold
+
+    # Per-anchor freshness: an individual cited rule may have lapsed or not yet
+    # taken effect, even when the KB as a whole is fresh. This is what lets the
+    # gate flag one expired rule (e.g. a tax rate past its expiry date).
+    today = date.today()
+    expired = sorted(
+        aid for aid in cited
+        if (d := _parse_date(anchors[aid].get("expires"))) and d < today
+    )
+    not_yet = sorted(
+        aid for aid in cited
+        if (d := _parse_date(anchors[aid].get("effective_from"))) and d > today
+    )
+    stale_anchors = expired + not_yet
+
+    fresh_flags = []
+    if stale:
+        fresh_flags.append(f"age_days={age} threshold={threshold}")
+    if expired:
+        fresh_flags.append(f"expired={expired}")
+    if not_yet:
+        fresh_flags.append(f"not_yet_effective={not_yet}")
 
     if unanchored:
         verdict = "REJECTED"          # a claim with no source = possible hallucination
-    elif missing or stale:
+    elif missing or fresh_flags:
         verdict = "REVIEW_REQUIRED"
     else:
         verdict = "TRUSTED"
@@ -193,11 +232,12 @@ def verify(role, output, anchors, meta):
     return {
         "completeness": "pass" if not missing else f"flag missing={missing}",
         "grounding": "pass" if not unanchored else f"flag unanchored={unanchored}",
-        "freshness": "pass" if not stale else f"flag age_days={age} threshold={threshold}",
+        "freshness": "pass" if not fresh_flags else "flag " + "; ".join(fresh_flags),
         "verdict": verdict,
         "_age_days": age,
         "_missing": missing,
         "_unanchored": unanchored,
+        "_stale_anchors": stale_anchors,
     }
 
 
@@ -217,8 +257,9 @@ def render(role, task, output, gate):
         print(f"    {k}: {gate[k]}")
 
 
-def log_run(domain, role, task, output, gate, meta):
-    required = ROLES[role]["required"]
+def log_run(domain, role, task, output, gate, meta, required=None):
+    if required is None:
+        required = ROLES.get(role, {}).get("required", list(output.keys()))
     filled = sum(1 for f in required if output.get(f))
     row = {
         "ts": datetime.now().isoformat(timespec="seconds"),
@@ -231,6 +272,7 @@ def log_run(domain, role, task, output, gate, meta):
         "gaps": gate["_missing"],
         "unanchored": gate["_unanchored"],
         "freshness_age_days": gate["_age_days"],
+        "stale_anchors": gate["_stale_anchors"],
         "verdict": gate["verdict"],
     }
     with LOG_PATH.open("a", encoding="utf-8") as f:
@@ -250,6 +292,61 @@ def run(domain, role, task, anchors, meta, poison=False):
 
 
 # --------------------------------------------------------------------------- #
+# Filing check — verify an externally-supplied filing (real input) against KB   #
+# --------------------------------------------------------------------------- #
+FILING_REQUIRED = ["period", "figures"]
+
+
+def check_filing(filing, anchors, meta):
+    """Gate a candidate filing supplied from outside (not a self-projection).
+
+    filing = {"period": str,
+              "figures": [{"line", "amount", "refs": [anchor ids], "source"}, ...]}
+
+    Reuses the same grounding + freshness gate, then adds the domain's invariant
+    that every reported figure must name a source document (#r5).
+    Returns (gate, output).
+    """
+    figures = filing.get("figures", [])
+    output = {
+        "period": ([{"value": filing.get("period", ""), "refs": []}]
+                   if filing.get("period") else []),
+        "figures": [
+            {"value": f'{f.get("line","?")}={f.get("amount","?")} '
+                      f'[src: {f.get("source") or "MISSING"}]',
+             "refs": f.get("refs", [])}
+            for f in figures
+        ],
+    }
+    gate = _gate(FILING_REQUIRED, output, anchors, meta)
+
+    missing_sources = [f.get("line", "?") for f in figures if not f.get("source")]
+    gate["sources"] = "pass" if not missing_sources else f"flag missing_source_for={missing_sources}"
+    if missing_sources and gate["verdict"] == "TRUSTED":
+        gate["verdict"] = "REVIEW_REQUIRED"
+    return gate, output
+
+
+def run_check(domain, filing_path, anchors, meta):
+    filing = json.loads(Path(filing_path).read_text(encoding="utf-8"))
+    gate, output = check_filing(filing, anchors, meta)
+    print(f"\n=== FILING CHECK — {domain}")
+    print(f"    file: {filing_path}")
+    print(f"    period: {filing.get('period', '(none)')}\n")
+    print("  figures:")
+    for it in output["figures"] or ["  (none)"]:
+        val = it["value"] if isinstance(it, dict) else it
+        refs = it.get("refs", []) if isinstance(it, dict) else []
+        print(f"    - {val}  refs={refs}")
+    print("\n  verification:")
+    for k in ("completeness", "grounding", "freshness", "sources", "verdict"):
+        print(f"    {k}: {gate[k]}")
+    log_run(domain, "filing-check", f"check {Path(filing_path).name}",
+            output, gate, meta, required=FILING_REQUIRED)
+    return gate
+
+
+# --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description="Role-Based Verifiable Wiki")
     ap.add_argument("--domain", default="support-ticket", help="domain under domains/")
@@ -259,6 +356,8 @@ def main():
     ap.add_argument("--self-check", action="store_true", help="run all roles")
     ap.add_argument("--demo-hallucination", action="store_true",
                     help="inject a fabricated fact and show the gate rejecting it")
+    ap.add_argument("--check", metavar="FILE",
+                    help="verify a candidate filing JSON against the KB")
     args = ap.parse_args()
 
     if args.list_domains:
@@ -270,6 +369,10 @@ def main():
     if not path.exists():
         ap.error(f"unknown domain '{args.domain}'. Available: {available_domains() or '(none)'}")
     meta, anchors = parse_kb(path)
+
+    if args.check:
+        run_check(args.domain, args.check, anchors, meta)
+        return
 
     if args.demo_hallucination:
         print(f"[{args.domain}] injecting a fabricated claim (no source anchor) into curator output...")

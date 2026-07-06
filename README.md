@@ -35,16 +35,26 @@ domains/<name>/knowledge-base.md  →  role template  →  projection  →  veri
 
 ---
 
+## Domains
+
+| Domain | Reliability lesson it proves |
+|---|---|
+| `support-ticket` | **grounding** — reject a fabricated source |
+| `vn-vat-compliance` | **per-anchor freshness + HITL** — flag one lapsed rule; keep a human on the filing action *(fully invented, not tax advice)* |
+
 ## Quickstart (from the repo root)
 
 ```bash
 python3 -m core.wiki --list-domains
 python3 -m core.wiki --domain support-ticket --role orchestrator --task "How is on-hold handled?"
-python3 -m core.wiki --domain support-ticket --role evaluator   --task "What must always hold?"
-python3 -m core.wiki --domain support-ticket --role curator      --task "What do we know, and what's unknown?"
-
 python3 -m core.wiki --domain support-ticket --self-check           # run all three roles
 python3 -m core.wiki --domain support-ticket --demo-hallucination   # watch the gate REJECT a fabricated fact
+
+# domain 2 — freshness: curator/evaluator cite a lapsed rule -> REVIEW_REQUIRED; orchestrator stays TRUSTED
+python3 -m core.wiki --domain vn-vat-compliance --self-check
+
+# verify a real input filing against the KB (grounding + freshness + source-document invariant)
+python3 -m core.wiki --domain vn-vat-compliance --check domains/vn-vat-compliance/examples/filings/lapsed-rate.json
 ```
 
 Every run appends a row to `measurement-log.jsonl` (domain, role, completeness, verdict, timing) —
@@ -67,7 +77,7 @@ Three independent checks on every extraction:
 
 - **Completeness** — every required field for the role is filled (declaring an unknown counts; silent omission doesn't).
 - **Grounding** — every claim cites a real anchor id (`#t5`, `#r1`, …) that exists in the KB. A claim with no valid source ⇒ **REJECTED**.
-- **Freshness** — the KB source is within its verification window.
+- **Freshness** — the KB is within its verification window, **and** no *individual* cited anchor has lapsed or is not-yet-effective (optional `expires` / `effective_from` per anchor). One expired rule flags on its own, even when the KB as a whole is fresh.
 
 Verdict: all pass → `TRUSTED` · freshness/completeness flag → `REVIEW_REQUIRED` · grounding flag → `REJECTED`.
 
@@ -80,9 +90,14 @@ role-based-verifiable-wiki/
 ├── core/
 │   └── wiki.py                        # shared, domain-agnostic engine
 ├── domains/
-│   └── support-ticket/
-│       ├── knowledge-base.md          # this domain's source of truth
+│   ├── support-ticket/
+│   │   ├── knowledge-base.md          # this domain's source of truth
+│   │   ├── examples/sample-run.md
+│   │   └── README.md
+│   └── vn-vat-compliance/             # domain 2 — freshness + HITL (invented)
+│       ├── knowledge-base.md
 │       ├── examples/sample-run.md
+│       ├── examples/filings/*.json    # sample inputs for --check
 │       └── README.md
 ├── tests/
 │   └── test_wiki.py                   # runs against every domain
@@ -93,13 +108,23 @@ role-based-verifiable-wiki/
 
 ## Adding a new domain
 
-1. Create `domains/<name>/knowledge-base.md` following the anchor schema
-   (`- **`#id`** type:state|transition|rule|open | key:value | ...`) and a `<!-- meta -->` block.
+1. Create `domains/<name>/knowledge-base.md` following the anchor schema and a `<!-- meta -->` block.
+   Each anchor is one bullet:
+   ```
+   - **`#id`** type:state|transition|rule|open | key:value | ...
+   ```
+   - `transition` anchors carry `from | to | handler | hitl | text`; set `hitl:true` where a human must stay in the loop.
+   - **Optional freshness fields** on any anchor: `expires:YYYY-MM-DD` and/or `effective_from:YYYY-MM-DD`.
+     When such an anchor is cited in an answer, the gate flags it once it has lapsed / before it takes
+     effect — even if the KB as a whole is fresh. Omit them and the anchor is always in-date.
+   - The `<!-- meta -->` block sets doc-level freshness: `last_verified:YYYY-MM-DD` + `freshness_days:N`.
 2. That's it — the engine, roles, and tests pick it up automatically:
    ```bash
    python3 -m core.wiki --domain <name> --self-check
    python3 -m unittest discover -s tests
    ```
+3. (Optional) To verify real inputs against the KB, drop sample filings under
+   `domains/<name>/examples/filings/*.json` and run `--check <file>` (see the vn-vat-compliance domain).
 
 The engine stays shared; only the knowledge differs per domain. If a domain ever needs a
 custom check, add a small `domains/<name>/hooks.py` — no forking the engine.

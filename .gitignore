@@ -1,6 +1,11 @@
 # runtime output
 measurement-log.jsonl
 
+# internal planning, research & reports — reference a private engagement and
+# employer context; NEVER publish. Keep local only.
+plans/
+docs/
+
 # python
 __pycache__/
 *.pyc

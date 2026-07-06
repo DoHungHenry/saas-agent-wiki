@@ -1,0 +1,7 @@
+{
+  "period": "2026-Q2",
+  "figures": [
+    {"line": "output_vat_standard", "amount": 120000, "refs": ["#r1"], "source": "output-invoice-8842"},
+    {"line": "input_vat_credit", "amount": 40000, "refs": ["#r5"]}
+  ]
+}

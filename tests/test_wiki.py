@@ -9,6 +9,7 @@ Stdlib unittest, no dependencies. From the repo root:
 """
 
 import unittest
+from datetime import date
 
 from core import wiki
 
@@ -69,6 +70,76 @@ class VerificationGateTests(unittest.TestCase):
         gate = wiki.verify("orchestrator", output, anchors, stale)
         self.assertTrue(gate["freshness"].startswith("flag"))
         self.assertNotEqual(gate["verdict"], "TRUSTED")
+
+    def test_per_anchor_expiry_flags_a_cited_lapsed_rule(self):
+        # A single cited rule that has lapsed (or is not yet effective) trips freshness,
+        # even when the KB as a whole is fresh. Date-independent via fixed far dates.
+        anchors = {
+            "#r1": {"id": "#r1", "type": "rule", "text": "current"},
+            "#r2": {"id": "#r2", "type": "rule", "text": "lapsed", "expires": "2000-01-01"},
+            "#r3": {"id": "#r3", "type": "rule", "text": "future", "effective_from": "2999-01-01"},
+        }
+        fresh_meta = {"last_verified": date.today().isoformat(), "freshness_days": "90"}
+
+        def cite(*ids):
+            return [{"value": i, "refs": [i]} for i in ids]
+
+        output = {  # fill every required curator field so completeness passes
+            "facts": cite("#r1", "#r2", "#r3"),
+            "source_anchors": cite("#r1"),
+            "freshness": [{"value": "n/a", "refs": []}],
+            "gaps_needing_owner": cite("#r1"),
+        }
+        gate = wiki.verify("curator", output, anchors, fresh_meta)
+        self.assertEqual(gate["grounding"], "pass", "all refs are real anchors")
+        self.assertEqual(gate["_missing"], [], "doc is complete")
+        self.assertIn("#r2", gate["_stale_anchors"], "lapsed rule not flagged")
+        self.assertIn("#r3", gate["_stale_anchors"], "not-yet-effective rule not flagged")
+        self.assertEqual(gate["verdict"], "REVIEW_REQUIRED")
+
+    def test_unexpired_anchors_stay_trusted(self):
+        # An anchor whose expiry is in the far future must NOT flag freshness.
+        anchors = {"#r1": {"id": "#r1", "type": "rule", "text": "ok", "expires": "2999-01-01"}}
+        fresh_meta = {"last_verified": date.today().isoformat(), "freshness_days": "90"}
+        output = {
+            "facts": [{"value": "#r1", "refs": ["#r1"]}],
+            "source_anchors": [{"value": "#r1", "refs": ["#r1"]}],
+            "freshness": [{"value": "n/a", "refs": []}],
+            "gaps_needing_owner": [{"value": "#r1", "refs": ["#r1"]}],
+        }
+        gate = wiki.verify("curator", output, anchors, fresh_meta)
+        self.assertEqual(gate["_stale_anchors"], [])
+        self.assertEqual(gate["verdict"], "TRUSTED")
+
+
+class FilingCheckTests(unittest.TestCase):
+    """The --check input mode: verify an externally-supplied filing against a KB."""
+
+    def setUp(self):
+        self.meta, self.anchors = wiki.parse_kb(wiki.kb_path("vn-vat-compliance"))
+
+    def _check(self, figures):
+        gate, _ = wiki.check_filing({"period": "T1", "figures": figures}, self.anchors, self.meta)
+        return gate
+
+    def test_clean_filing_is_trusted(self):
+        gate = self._check([{"line": "a", "amount": 1, "refs": ["#r1"], "source": "inv-1"}])
+        self.assertEqual(gate["verdict"], "TRUSTED")
+
+    def test_filing_citing_lapsed_rule_is_review_required(self):
+        gate = self._check([{"line": "a", "amount": 1, "refs": ["#r3"], "source": "inv-1"}])
+        self.assertTrue(gate["freshness"].startswith("flag"))
+        self.assertEqual(gate["verdict"], "REVIEW_REQUIRED")
+
+    def test_filing_citing_missing_anchor_is_rejected(self):
+        gate = self._check([{"line": "a", "amount": 1, "refs": ["#r99"], "source": "inv-1"}])
+        self.assertIn("#r99", gate["_unanchored"])
+        self.assertEqual(gate["verdict"], "REJECTED")
+
+    def test_filing_without_source_flags_the_source_invariant(self):
+        gate = self._check([{"line": "a", "amount": 1, "refs": ["#r1"]}])
+        self.assertTrue(gate["sources"].startswith("flag"))
+        self.assertEqual(gate["verdict"], "REVIEW_REQUIRED")
 
 
 if __name__ == "__main__":
